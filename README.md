@@ -1,68 +1,44 @@
-# Vacuum Bot 🌀
+# Vacuum Bot — Obstacle Avoidance 🚧
 
-A simulated Roomba-style differential-drive robot in ROS 2 + Gazebo, built to autonomously follow a black line track using its onboard camera. It also carries LiDAR-based obstacle-avoidance logic that can run as an alternative behavior.
+LiDAR-based obstacle avoidance for the `vacuum_bot` differential-drive robot in ROS 2 + Gazebo. Two nodes work together: one turns raw LiDAR data into simple zone distances, the other turns those distances into steering commands that dodge obstacles and keep the robot moving.
 
-> ⚠️ **Working copy is incomplete.** The uploaded project is missing files that its own `CMakeLists.txt` and Git history expect: `package.xml` is empty, and `launch/vacuum.launch.py`, `config/bridge.yaml`, and all three files under `vacuum_bot/` (`line_follower_node.py`, `lidar_scanner_node.py`, `path_planner_node.py`) are absent. As-is, `colcon build` will fail. Everything below reflects the last committed ("Restored python nodes") state of the repo, recovered from the local `.git` history — restore those files (`git checkout HEAD -- .` in the repo) before building. See **Restoring Missing Files** at the bottom.
+> ⚠️ **Working copy is incomplete.** `lidar_scanner_node.py` and `path_planner_node.py` are missing from the uploaded project (along with `package.xml`, the launch file, and `config/bridge.yaml`), though they exist in the repo's Git history. Restore them with `git checkout HEAD -- .` in the project root before building — see the note at the bottom.
 
 ## How It Works
 
-Two independent behaviors are wired up around a common wheeled base:
+**1. `lidar_scanner_node.py` — LiDAR → Zone Distances**
+- Subscribes to the raw 360° scan on `/model/vacuum_bot/scan`.
+- Splits the scan array into three equal zones: **right** (start of array), **front** (middle), **left** (end of array).
+- For each zone, finds the minimum valid distance (ignoring `inf` readings and anything closer than 0.15 m).
+- Publishes `[front, left, right]` as a `Float32MultiArray` on `/processed_scan`.
 
-**1. Line Following (camera-based, active in the current launch file)**
-- `line_follower_node.py` subscribes to the robot's camera image, crops the bottom 30% of the frame (the floor just ahead), and thresholds it in HSV to isolate the black line.
-- It computes the line's centroid and steers proportionally: keep the line centered by adjusting `angular.z` based on how far the centroid is from the image's horizontal center.
-- If no line is found, it slow-rotates in place to search for the track again.
-
-**2. Obstacle Avoidance (LiDAR-based, standalone pair of nodes)**
-- `lidar_scanner_node.py` subscribes to the raw 360° LiDAR scan, splits it into **front / left / right** zones, and publishes each zone's minimum obstacle distance to `/processed_scan`.
-- `path_planner_node.py` subscribes to `/processed_scan` and drives forward when the front is clear; when an obstacle is within `0.8 m` (+0.2 m buffer), it locks onto whichever side (left/right) is more open and commits to that turn direction until the front clears again — this prevents left/right flickering at a wall.
-- These two nodes are **not currently included** in `vacuum.launch.py` (only the line follower is) — they'd need to be added to `LaunchDescription` to run, or launched manually, if you want obstacle-avoidance instead of/alongside line following.
-
-## Robot Model
-
-The robot (`roomba`, package `vacuum_bot`) is a two-wheel differential-drive base with two ball casters, defined in `urdf/vacuum_bot.urdf.xacro` and including:
-- Cylindrical chassis (0.25 m radius, 0.15 m tall)
-- Two driven wheels (left/right, continuous joints) + two passive caster balls (front/rear) for stability
-- **LiDAR** (`urdf/lidar.xacro`): 180-sample GPU LiDAR, ±180°, 0.15–12 m range, on topic `/model/vacuum_bot/scan`
-- **Camera** (`urdf/camera.xacro`): 640×480 front-facing camera with an optical-frame correction joint, on topic `/model/vacuum_bot/image_raw`
-- A Gazebo `DiffDrive` plugin (`/model/vacuum_bot/cmd_vel`) and a `JointStatePublisher` plugin publishing wheel joint states
-
-## World
-
-`worlds/my_world.sdf` is a flat ground plane with a **black line track** painted on it (a straight segment plus two 90°-ish curves) — the course the line follower is meant to trace.
-
-## Project Structure (as committed)
+**2. `path_planner_node.py` — Zone Distances → Steering**
+- Subscribes to `/processed_scan`.
+- **Clear path** (front > 1.0 m, i.e. safe distance + 0.2 m buffer): drives straight ahead at `linear.x = 0.3`, and resets its turning memory.
+- **Obstacle ahead** (front ≤ 1.0 m): slows to a crawl (`linear.x = 0.05`) and turns toward whichever side is more open (left vs. right). Crucially, it **locks in** that turn direction and keeps turning that way until the front is clear again — this stops the robot from flickering back and forth between left and right when it's boxed in.
+- Publishes the resulting `Twist` to `/model/vacuum_bot/cmd_vel`.
 
 ```
-vacuum_bot/
-├── vacuum_bot/
-│   ├── __init__.py
-│   ├── line_follower_node.py      # Camera → line-centroid steering
-│   ├── lidar_scanner_node.py      # LiDAR → 3-zone min-distance publisher
-│   └── path_planner_node.py       # Zone distances → obstacle-avoidance steering
-├── launch/
-│   └── vacuum.launch.py           # Brings up Gazebo, robot, bridge, camera view, line follower
-├── config/
-│   └── bridge.yaml                # ROS↔Gazebo topic bridge spec (cmd_vel, odom, tf, scan)
-├── urdf/
-│   ├── vacuum_bot.urdf.xacro      # Main robot description
-│   ├── lidar.xacro                # LiDAR sensor + link
-│   └── camera.xacro               # Camera sensor + link
-├── worlds/
-│   └── my_world.sdf               # Ground plane + black line track
-├── CMakeLists.txt
-└── package.xml
+LiDAR scan ──▶ lidar_scanner_node ──▶ /processed_scan ──▶ path_planner_node ──▶ cmd_vel
+              (3-zone min distance)   [front, left, right]   (locked-turn avoidance)
 ```
+
+## Tuning Parameters
+
+| Parameter | Location | Default | Effect |
+|---|---|---|---|
+| Safe distance | `path_planner_node.py` → `self.safe_distance` | `0.8 m` | Distance threshold that triggers avoidance (with a further +0.2 m buffer before resuming straight-ahead) |
+| Forward speed | `path_planner_node.py` | `0.3` (clear), `0.05` (avoiding) | Linear speed in each state |
+| Turn speed | `path_planner_node.py` | `±0.6` | Angular speed while locked into a turn |
+| LiDAR samples | `urdf/lidar.xacro` | `180` over ±180° | Scan resolution feeding the zone split |
+| LiDAR range | `urdf/lidar.xacro` | `0.15–12.0 m` | Min/max valid distance |
 
 ## Prerequisites
 
-- ROS 2 (Jazzy or compatible) with `ros_gz_sim`, `ros_gz_bridge`, `robot_state_publisher`, `rqt_image_view`
-- Gazebo (`gz` sim) matching your ROS 2 distro's bridge
-- Python packages: `opencv-python`, `numpy`, `cv_bridge` (usually available via your ROS 2 desktop install)
+- ROS 2 (Jazzy or compatible) with `ros_gz_sim`, `ros_gz_bridge`, `robot_state_publisher`
+- Gazebo (`gz` sim)
 
-```bash
-pip install opencv-python numpy
-```
+No extra Python packages are needed for these two nodes specifically (no OpenCV/camera dependency — that's only used by the separate line-follower node).
 
 ## Build
 
@@ -73,49 +49,43 @@ source install/setup.bash
 
 ## Run
 
+These two nodes aren't currently included in `vacuum.launch.py` (only the line follower is). Bring up the simulation as usual, then run them manually:
+
 ```bash
+# Terminal 1 — sim + robot + bridge
 ros2 launch vacuum_bot vacuum.launch.py
-```
 
-This will:
-1. Launch Gazebo with `my_world.sdf` (ground + line track)
-2. Publish the robot description and spawn `vacuum_bot` at the origin
-3. Bridge `cmd_vel`, `odom`, `tf`, `scan`, `image_raw`, and `camera_info` between ROS 2 and Gazebo
-4. Open `rqt_image_view` on the robot's camera feed
-5. Start `line_follower_node`, so the robot begins tracing the black line
-6. Attempt a one-shot `gz model` command 3 s in, intended to make sure the LiDAR link is properly recognized by Gazebo (a workaround for a sensor-linking quirk, not strictly required on every setup)
-
-To run **obstacle avoidance** instead, launch the two extra nodes alongside (or instead of) the line follower:
-```bash
+# Terminal 2 — obstacle avoidance
 ros2 run vacuum_bot lidar_scanner_node.py
+
+# Terminal 3 — path planner
 ros2 run vacuum_bot path_planner_node.py
 ```
 
-## Key Topics
+Don't also run `line_follower_node.py` at the same time — both it and `path_planner_node.py` publish to the same `/model/vacuum_bot/cmd_vel` topic, and their commands will fight each other.
 
-| Topic | Type | Description |
+If you want obstacle avoidance to start automatically with everything else, add both nodes to the `LaunchDescription` in `vacuum.launch.py` (in place of, or alongside, the `line_node` entry).
+
+## Topics
+
+| Topic | Type | Direction |
 |---|---|---|
-| `/model/vacuum_bot/cmd_vel` | `geometry_msgs/Twist` | Velocity commands (from either behavior) |
-| `/model/vacuum_bot/odom` | `nav_msgs/Odometry` | Robot odometry |
-| `/model/vacuum_bot/scan` | `sensor_msgs/LaserScan` | LiDAR scan |
-| `/model/vacuum_bot/image_raw` | `sensor_msgs/Image` | Camera feed |
-| `/model/vacuum_bot/camera_info` | `sensor_msgs/CameraInfo` | Camera calibration |
-| `/processed_scan` | `std_msgs/Float32MultiArray` | `[front, left, right]` min distances, from `lidar_scanner_node` |
+| `/model/vacuum_bot/scan` | `sensor_msgs/LaserScan` | Gazebo → `lidar_scanner_node` |
+| `/processed_scan` | `std_msgs/Float32MultiArray` | `lidar_scanner_node` → `path_planner_node` |
+| `/model/vacuum_bot/cmd_vel` | `geometry_msgs/Twist` | `path_planner_node` → Gazebo (DiffDrive plugin) |
+
+## Known Limitations
+
+- The direction lock only releases once the front is fully clear again (> 1.0 m), so in a narrow gap the robot can commit to a worse side and scrape past rather than re-evaluating mid-turn.
+- Zone splitting is a simple three-way array slice, not angle-aware — if you change the LiDAR's `samples` or FOV in `lidar.xacro`, the zone boundaries in `lidar_scanner_node.py` should be revisited.
+- No reverse/backup behavior — if the robot gets close to something on all sides, it will still just crawl forward slowly while turning rather than backing away.
 
 ## Restoring Missing Files
 
-Your local repo's Git history (last commit: `da2126f "Restored python nodes"`) still has everything described above, even though the working directory doesn't. To restore it:
-
 ```bash
 cd vacuum_bot
-git status               # confirms the deleted/modified files listed above
-git checkout HEAD -- .    # restores package.xml, launch/, config/, and vacuum_bot/*.py from the last commit
+git status               # confirms what's missing vs. the last commit
+git checkout HEAD -- .    # restores package.xml, launch/, config/, and vacuum_bot/*.py
 ```
 
-Review the diff first if you made intentional edits to `worlds/my_world.sdf` you want to keep — that file also differs from `HEAD` (174 line changes), so a blanket `checkout HEAD -- .` will overwrite it too.
-
-## Notes / Known Limitations
-
-- Line detection uses a fixed HSV brightness threshold (`upper_black = [180,255,80]`) — tune this if the track isn't reliably detected under different lighting.
-- The two "modes" (line following vs. obstacle avoidance) both publish to the same `cmd_vel` topic and aren't currently arbitrated — don't run both at once, or their commands will fight each other.
-- `path_planner_node`'s direction lock only resets once the front is fully clear again, so tight/narrow obstacle gaps can cause it to commit to a suboptimal side.
+Check the diff on `worlds/my_world.sdf` first — it also differs from `HEAD`, so a blanket checkout will overwrite any changes you made there too.
