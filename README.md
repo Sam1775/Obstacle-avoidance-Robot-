@@ -2,7 +2,6 @@
 
 LiDAR-based obstacle avoidance for the `vacuum_bot` differential-drive robot in ROS 2 + Gazebo. Two nodes work together: one turns raw LiDAR data into simple zone distances, the other turns those distances into steering commands that dodge obstacles and keep the robot moving.
 
-> ⚠️ **Working copy is incomplete.** `lidar_scanner_node.py` and `path_planner_node.py` are missing from the uploaded project (along with `package.xml`, the launch file, and `config/bridge.yaml`), though they exist in the repo's Git history. Restore them with `git checkout HEAD -- .` in the project root before building — see the note at the bottom.
 
 ## How It Works
 
